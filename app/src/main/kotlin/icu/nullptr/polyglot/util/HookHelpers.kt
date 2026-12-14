@@ -60,6 +60,9 @@ fun hook(
     module.hook(executable)
         .intercept(hooker)
 
+fun deoptimize(executable: Executable): Boolean =
+    runCatching { module.deoptimize(executable) }.getOrDefault(false)
+
 fun hookBefore(
     executable: Executable,
     before: (XposedInterface.Chain) -> Unit,

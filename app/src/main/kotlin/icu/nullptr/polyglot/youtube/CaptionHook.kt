@@ -11,12 +11,14 @@ import icu.nullptr.polyglot.captions.CaptionLanguageState
 import icu.nullptr.polyglot.captions.CaptionSession
 import icu.nullptr.polyglot.module
 import icu.nullptr.polyglot.translate.TranslationManager
+import icu.nullptr.polyglot.util.deoptimizeCallers
 import icu.nullptr.polyglot.util.hook
 import icu.nullptr.polyglot.util.logD
 import icu.nullptr.polyglot.util.logI
 import icu.nullptr.polyglot.util.logV
 import icu.nullptr.polyglot.util.logW
 import icu.nullptr.polyglot.util.toMethod
+import io.github.libxposed.api.XposedInterface
 import org.luckypray.dexkit.DexKitBridge
 import org.luckypray.dexkit.result.ClassData
 import org.luckypray.dexkit.result.MethodData
@@ -66,13 +68,16 @@ object CaptionHook : BaseHook {
     }
 
     private fun installTimelineBuildHook(dexkit: DexKitBridge): Boolean {
-        val method = dexkit.findCaptionTimelineBuildMethod()
-            ?.toMethod() ?: run {
+        val methodData = dexkit.findCaptionTimelineBuildMethod() ?: run {
             logW(name, "Caption timeline builder not found")
             return false
         }
+        val method = runCatching { methodData.toMethod() }.getOrNull() ?: run {
+            logW(name, "Caption timeline builder method unresolved: ${methodData.descriptor}")
+            return false
+        }
 
-        hook(method) { chain ->
+        tryHook(method, "caption timeline builder") { chain ->
             val result = chain.proceed()
             if (module.config.enabled) {
                 val newCues = observeTimeline(result)
@@ -80,39 +85,42 @@ object CaptionHook : BaseHook {
                 logObservedCueCount(newCues.size, source = "timeline")
             }
             result
-        }
+        } ?: return false
 
-        logD(name, "Hooked caption timeline builder: ${method.shortName()}")
+        val deoptimized = methodData.deoptimizeCallers(name)
+        logD(name, "Hooked caption timeline builder: ${method.shortName()} (deoptimized $deoptimized caller(s))")
         return true
     }
 
     private fun installRenderTextHooks(dexkit: DexKitBridge): Boolean {
-        val methods = dexkit.findCaptionRenderTextMethods()
-            .map { it.toMethod() }
-            .filter { method ->
+        val candidates = dexkit.findCaptionRenderTextMethods()
+            .mapNotNull { methodData ->
+                runCatching { methodData to methodData.toMethod() }.getOrNull()
+            }
+            .filter { (_, method) ->
                 View::class.java.isAssignableFrom(method.declaringClass) &&
                         method.declaringClass.hasInstanceFieldAssignableTo(Editable::class.java)
             }
-            .distinctBy { it.stableId() }
+            .distinctBy { (_, method) -> method.stableId() }
 
         var installed = 0
-        for (method in methods) {
-            hook(method) { chain ->
+        for ((methodData, method) in candidates) {
+            tryHook(method, "caption renderer") { chain ->
                 if (applyingTranslatedText.get() == true) {
-                    return@hook chain.proceed()
+                    return@tryHook chain.proceed()
                 }
 
                 if (!module.config.enabled) {
-                    return@hook chain.proceed()
+                    return@tryHook chain.proceed()
                 }
 
-                val thisObject = chain.thisObject ?: return@hook chain.proceed()
+                val thisObject = chain.thisObject ?: return@tryHook chain.proceed()
                 if (!thisObject.javaClass.hasInstanceFieldAssignableTo(Editable::class.java)) {
-                    return@hook chain.proceed()
+                    return@tryHook chain.proceed()
                 }
 
                 val original = chain.getArg(0) as? CharSequence
-                    ?: return@hook chain.proceed()
+                    ?: return@tryHook chain.proceed()
                 val normalizedOriginal = CaptionCue.normalize(original.toString())
                 rememberRendererState(thisObject, method, normalizedOriginal)
 
@@ -127,7 +135,7 @@ object CaptionHook : BaseHook {
                         renderedFragment = normalizedOriginal,
                         translated = translation.translated,
                     )
-                    return@hook chain.proceed(arrayOf(replacement))
+                    return@tryHook chain.proceed(arrayOf(replacement))
                 }
 
                 val formatted = formatCaption(original)
@@ -136,9 +144,10 @@ object CaptionHook : BaseHook {
                 } else {
                     chain.proceed(arrayOf(formatted))
                 }
-            }
+            } ?: continue
 
-            logD(name, "Hooked caption renderer: ${method.shortName()}")
+            val deoptimized = methodData.deoptimizeCallers(name)
+            logD(name, "Hooked caption renderer: ${method.shortName()} (deoptimized $deoptimized caller(s))")
             installed++
         }
 
@@ -154,48 +163,57 @@ object CaptionHook : BaseHook {
             return false
         }
 
-        val methods = dexkit.findCaptionTrackStateMethods(trackClassName)
-            .map { it.toMethod() }
-            .distinctBy { it.stableId() }
+        val candidates = dexkit.findCaptionTrackStateMethods(trackClassName)
+            .mapNotNull { methodData ->
+                runCatching { methodData to methodData.toMethod() }.getOrNull()
+            }
+            .distinctBy { (_, method) -> method.stableId() }
 
-        if (methods.isEmpty()) {
+        if (candidates.isEmpty()) {
             logW(name, "Caption language methods not found")
             return false
         }
 
-        for (method in methods) {
-            hook(method) { chain ->
+        var installed = 0
+        for ((methodData, method) in candidates) {
+            tryHook(method, "caption language tracker") { chain ->
                 observeCaptionTrack(chain.getArg(0), "${method.shortName()} arg0")
                 val result = chain.proceed()
                 result
-            }
+            } ?: continue
+
+            methodData.deoptimizeCallers(name)
+            installed++
         }
 
-        logD(name, "Hooked caption language trackers: ${methods.size}")
-        return true
+        logD(name, "Hooked caption language trackers: $installed")
+        return installed > 0
     }
 
     private fun installOverlayUpdateHooks(dexkit: DexKitBridge): Boolean {
-        val methods = dexkit.findCaptionOverlayUpdateMethods()
-            .map { it.toMethod() }
-            .filter { method ->
+        val candidates = dexkit.findCaptionOverlayUpdateMethods()
+            .mapNotNull { methodData ->
+                runCatching { methodData to methodData.toMethod() }.getOrNull()
+            }
+            .filter { (_, method) ->
                 View::class.java.isAssignableFrom(method.declaringClass) &&
                         method.declaringClass.hasInstanceFieldAssignableTo(SparseArray::class.java)
             }
-            .distinctBy { it.stableId() }
+            .distinctBy { (_, method) -> method.stableId() }
 
         var installed = 0
-        for (method in methods) {
-            hook(method) { chain ->
+        for ((methodData, method) in candidates) {
+            tryHook(method, "caption overlay update") { chain ->
                 if (module.config.enabled) {
                     val newCues = observeCueList(chain.getArg(0))
                     requestTranslations(newCues, source = "overlay")
                     logObservedCueCount(newCues.size, source = "overlay")
                 }
                 chain.proceed()
-            }
+            } ?: continue
 
-            logD(name, "Hooked caption overlay update: ${method.shortName()}")
+            val deoptimized = methodData.deoptimizeCallers(name)
+            logD(name, "Hooked caption overlay update: ${method.shortName()} (deoptimized $deoptimized caller(s))")
             installed++
         }
 
@@ -443,6 +461,15 @@ object CaptionHook : BaseHook {
         }
     }
 
+    private fun tryHook(
+        method: Method,
+        target: String,
+        hooker: XposedInterface.Hooker,
+    ): XposedInterface.HookHandle? =
+        runCatching { hook(method, hooker) }
+            .onFailure { e -> logW(name, "Unable to hook $target: ${method.shortName()}", e) }
+            .getOrNull()
+
     private fun Executable.shortName(): String =
         "${declaringClass.name}#$name(${parameterTypes.joinToString { it.simpleName }})"
 
@@ -483,6 +510,17 @@ object CaptionHook : BaseHook {
         return false
     }
 
+    private fun ClassData.hasSuperClass(className: String): Boolean {
+        var clazz: ClassData? = this
+        while (clazz != null) {
+            if (clazz.name == className) {
+                return true
+            }
+            clazz = clazz.superClass
+        }
+        return false
+    }
+
     private fun DexKitBridge.findCaptionRenderTextMethods(): List<MethodData> =
         findMethod {
             matcher {
@@ -490,8 +528,10 @@ object CaptionHook : BaseHook {
                 paramTypes("java.lang.CharSequence")
             }
         }.filter { method ->
-            method.declaredClass?.hasInstanceFieldTypeInHierarchy(EDITABLE_TYPE) == true
-            && !method.isConstructor
+            method.isMethod &&
+                    !Modifier.isAbstract(method.modifiers) &&
+                    !Modifier.isNative(method.modifiers) &&
+                    method.declaredClass?.hasInstanceFieldTypeInHierarchy(EDITABLE_TYPE) == true
         }
 
     private fun DexKitBridge.findCaptionOverlayUpdateMethods(): List<MethodData> =
@@ -501,8 +541,13 @@ object CaptionHook : BaseHook {
                 paramTypes("java.util.List")
             }
         }.filter { method ->
-            method.declaredClass?.hasInstanceFieldTypeInHierarchy(SPARSE_ARRAY_TYPE) == true
-            && !method.isConstructor
+            val declaredClass = method.declaredClass
+            method.isMethod &&
+                    !Modifier.isAbstract(method.modifiers) &&
+                    !Modifier.isNative(method.modifiers) &&
+                    declaredClass != null &&
+                    !declaredClass.hasSuperClass(LITHO_COMPONENT_HOST_TYPE) &&
+                    declaredClass.hasInstanceFieldTypeInHierarchy(SPARSE_ARRAY_TYPE)
         }
 
     private fun DexKitBridge.findCaptionTrackClassName(): String? =
@@ -512,7 +557,7 @@ object CaptionHook : BaseHook {
                 usingEqStrings(AUTO_TRANSLATE_CAPTIONS_OPTION)
             }
         }.singleOrNull { method -> method.isMethod && method.paramCount == 0 }
-            ?.toMethod()
+            ?.let { runCatching { it.toMethod() }.getOrNull() }
             ?.declaringClass
             ?.name
 
@@ -525,7 +570,8 @@ object CaptionHook : BaseHook {
             }
         }.filter { method ->
             method.isMethod &&
-                    !Modifier.isAbstract(method.modifiers)
+                    !Modifier.isAbstract(method.modifiers) &&
+                    !Modifier.isNative(method.modifiers)
         }
 
     private const val NON_DECREASING_SUBTITLE_TIME_ERROR =
@@ -534,6 +580,7 @@ object CaptionHook : BaseHook {
     private const val MENU_ITEM_CAPTIONS_KEY = "menu_item_captions"
     private const val EDITABLE_TYPE = "android.text.Editable"
     private const val SPARSE_ARRAY_TYPE = "android.util.SparseArray"
+    private const val LITHO_COMPONENT_HOST_TYPE = "com.facebook.litho.ComponentHost"
     private const val RENDERER_STATE_TTL_MS = 2_000L
 
     private data class RendererState(
