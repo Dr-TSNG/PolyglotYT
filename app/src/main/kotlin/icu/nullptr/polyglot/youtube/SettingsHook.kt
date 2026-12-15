@@ -1,5 +1,6 @@
 package icu.nullptr.polyglot.youtube
 
+import icu.nullptr.polyglot.util.deoptimizeCallers
 import icu.nullptr.polyglot.util.hook
 import icu.nullptr.polyglot.util.logD
 import icu.nullptr.polyglot.util.logI
@@ -20,8 +21,7 @@ object SettingsHook : BaseHook {
     override fun install(dexkit: DexKitBridge): Int {
         val methods = dexkit.resolvePreferenceMethods()
 
-
-        val preferenceAdapter = HostPreferenceAdapter(dexkit.resolvePreferenceMethods())
+        val preferenceAdapter = HostPreferenceAdapter(methods)
         pageController = SettingsPageController(preferenceAdapter)
 
         var installed = 0
@@ -48,7 +48,8 @@ object SettingsHook : BaseHook {
             result
         }
 
-        logD(name, "Hooked preference resource loader: ${resourceLoadMethod.shortName()}")
+        val deoptimized = methods.resourceLoadData?.deoptimizeCallers(name) ?: 0
+        logD(name, "Hooked preference resource loader: ${resourceLoadMethod.shortName()} (deoptimized $deoptimized caller(s))")
         return true
     }
 
@@ -66,7 +67,8 @@ object SettingsHook : BaseHook {
             chain.proceed()
         }
 
-        logD(name, "Hooked preference click dispatcher: ${clickMethod.shortName()}")
+        val deoptimized = methods.clickData?.deoptimizeCallers(name) ?: 0
+        logD(name, "Hooked preference click dispatcher: ${clickMethod.shortName()} (deoptimized $deoptimized caller(s))")
         return true
     }
 }
